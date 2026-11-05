@@ -1,356 +1,285 @@
 # Networking Notes
 
-These are my notes from learning networking the slow way — by building seven
-small things and breaking them, instead of watching videos. Each project
-added one idea, and each idea built on the one before it.
+I learned networking by building small things and breaking them, not by
+watching videos. Seven projects, one idea each, and then one tool that puts
+them all together. I wrote these notes for a friend who knows a little Python
+and nothing about networks. If that's you, you can read this top to bottom and
+come out the other side understanding what really happens when you open a
+website.
 
-I wrote this for a friend who knows a little Python but nothing about networks.
-If that's you, you should be able to read it top to bottom and come out the
-other side actually understanding what happens when you open a website.
+I'm not pretending I got it right the first time. Most of what I actually
+learned came from things going wrong, so the mistakes are in here too. They
+were usually the interesting part anyway.
 
-I'm not going to pretend I knew all this going in. A lot of it I learned from
-things that broke, and I've written those bits down too, because the mistakes
-were usually the interesting part.
+## The whole picture, before the details
 
----
+When you type a name like google.com into a browser, a lot happens before a
+single pixel shows up. First your computer has to turn that name into a number,
+an IP address, because numbers are what machines use to find each other. That
+lookup is DNS, the internet's phonebook.
 
-## The big picture first
+Once it has the number, it opens a connection to that machine on a specific
+port. Think of the IP address as a building and the port as a room number
+inside it. That connection is usually TCP, and TCP's whole job is to make the
+conversation reliable and in order. If something gets lost on the way, TCP
+quietly sends it again.
 
-Here's the whole journey in one picture. Everything below this is just detail.
+Then the two sides talk by sending bytes back and forth. What those bytes mean
+depends on the protocol they agreed on. HTTP is how you ask for a web page.
+TLS is the layer that scrambles the conversation so nobody sitting in the
+middle can read or change it.
 
-```
-   you type                  the machine does
-   ---------                 ----------------
-   "google.com"
-        |
-        |  1. DNS looks up the name ......... "what number is google.com?"
-        v                                          -> 142.250.x.x
-   an IP address
-        |
-        |  2. open a connection to that IP on a port (TCP)
-        v
-   a connection
-        |
-        |  3. send bytes one way, receive bytes back
-        v
-   a conversation
-        |
-        |  4. speak a protocol: HTTP asks for a page,
-        v      TLS wraps it in encryption
-   a web page
-```
+Every project below is one part of that story.
 
-Every project below is one box in that picture. That was the whole plan.
+## 1. Making two programs talk
 
----
+The first project was the simplest possible network conversation. One program
+waits for a connection, the other connects, and whatever one sends comes
+straight back. It's the networking version of shouting into a canyon and
+hearing your own voice.
 
-## 1. tcp-echo — the "hello world" of networking
+The waiting side is called a server. It takes a socket, which is basically a
+phone, and binds it to an address and a port, which is like claiming a room and
+sitting next to the phone in it. Then it listens, and when a client calls, it
+accepts. The client does the easy part: it creates a socket, connects, and
+starts talking.
 
-**The one-line idea:** two programs. One waits for a connection, the other
-connects, and whatever you send comes right back. Like shouting into a canyon.
+What really clicked for me was that the server has to already be listening
+before the client tries to connect. If it isn't, the client gets "connection
+refused." That's not a bug. That's the network telling you nobody was home.
 
-**What I built:** a small server and client in plain Python. The server can
-handle several people at once (each in its own thread), and there are four
-tests.
+One thing surprised me. On this laptop, trying to connect to a closed port
+takes about two seconds before the refusal comes back. Two whole seconds just
+to hear no. That little detail bit me later, because if a test only waits one
+second, it decides the port is invisible when really it just hadn't answered
+yet.
 
-**The words, in plain English:**
+The bigger lesson was about waiting. Receiving data just sits there until
+something arrives. That means one slow client can freeze a whole server, unless
+you give each client its own worker to handle it.
 
-- A **socket** is like a phone. You make one, and it can talk to another one.
-- An **IP address** is a building's address. A **port** is the room number
-  inside it. A server "listens" on one room number.
-- The server **binds** to an address and port (claims the room), **listens**
-  (sits by the phone), and **accepts** (picks up when someone calls).
+## 2. When one client isn't enough
 
-**What actually clicked:** a server has to be listening *before* the client
-tries to connect. If it isn't, the client gets "connection refused" — that's
-not a bug, that's the network telling you nobody was home.
+The next step was turning the echo into a chat room. Same idea, except a
+message from one person goes to everyone else instead of back to the sender.
+The server keeps a list of who is connected, and whenever someone speaks it
+passes the message along to the rest.
 
-**What surprised me:** on this laptop, connecting to a closed port takes about
-two seconds before it says "refused." Two whole seconds to hear "no." That
-mattered later — if a test only waits one second, it thinks the port is
-invisible when really it just hadn't answered yet.
+Now there are several workers running at once, one per connected person. The
+moment you have several workers sharing a list, you have a new problem. If two
+of them edit that list at the same moment, they can trip over each other and
+corrupt it. The fix is a lock, which is just a "one at a time" sign. Whoever
+holds the lock gets to touch the list, and everyone else waits their turn.
 
-**The lesson:** `recv()` just sits there and waits until data arrives. That's
-why one slow client can freeze a whole server — unless you give each client
-its own thread.
+The client needed two workers as well, one to type and one to listen. That's
+because receiving blocks. If your only worker is sitting there waiting to
+receive, it can't also let you type, so you'd be stuck. Giving receiving its
+own worker keeps the typing responsive.
 
----
+This is also where I hit my best bug. I forgot the encode step. In Python
+3, text and raw bytes are two different types, and the network only understands
+bytes. I handed the send function a piece of text, it threw an error, and my
+error handling was only catching network errors, so the error slipped past it
+and that worker quietly died.
 
-## 2. tcp-chat — when one client isn't enough
+Here's the nasty part. A dead worker doesn't crash the program. It just stops.
+So the server cheerfully announced that Alice had left the chat, even though
+Alice was still sitting right there. That taught me something I still think
+about: silent failures are the worst kind. When something weird happens for no
+reason, check whether a worker actually died without telling anyone.
 
-**The one-line idea:** same as echo, except a message from one person goes to
-*everyone else* instead of back to the sender. A chat room.
+## 3. Turning names into numbers
 
-**What I built:** a threaded server that keeps a list of connected people and
-broadcasts each message to all of them except the sender. It announces when
-someone joins or leaves. The client uses two threads — one for typing, one for
-listening — so you can do both at the same time.
+Somewhere before any of that can happen, the name has to become an address.
+This project does that lookup, does the reverse, times it, and asks different
+DNS servers what they think.
 
-**The words:**
+DNS is the phonebook. You give it a name, it gives you a number. Nobody
+memorises IP addresses. They memorise names and let DNS fill in the rest. Most
+of the time DNS uses UDP, which is worth understanding now because it behaves
+completely differently from TCP.
 
-- A **thread** is a worker inside the program. Several threads = several
-  workers, all running at once.
-- A **lock** is a "one at a time" sign on a shared thing. If two threads edit
-  the same list at once, they can trip over each other and corrupt it. The
-  lock makes them take turns.
+UDP is a postcard. You scribble your question, drop it in the mail, and hope
+for an answer. There's no handshake, no tracking, no guarantee it arrives, and
+nobody tells you if it got lost. It's fast and cheap, and for a short question
+like "what is the address of this name" that trade is worth it.
 
-**What broke (the best part):** I forgot one `.encode()`. In Python 3, text
-("strings") and raw bytes are different types, and the network only speaks
-bytes. I handed `sendall` a string, it threw a `TypeError`, my error handler
-was only catching network errors (`OSError`), so the exception escaped and
-**that thread quietly died.** The server then happily announced "Alice left"
-even though Alice was still sitting there.
+The thing that genuinely surprised me was this. The same domain gives different
+IP addresses depending on which DNS server you ask. That's not a mistake.
+Big sites hand out different addresses so you get sent to a server that's
+nearby. It's called load balancing, and you can watch it happen from your own
+terminal just by asking a few different servers the same question.
 
-**What I learned from it:** a dead thread says nothing. It doesn't crash the
-program, it just stops. So when you see weird behaviour like someone "leaving"
-for no reason, check whether a worker actually died silently. Also: in Python 3,
-strings are not bytes, and mixing them up is one of the most common networking
-bugs.
+The lesson I took away is that before anything else happens on the internet, a
+name lookup happens first. It's the quiet first step nobody thinks about, right
+up until it breaks, and then nothing works at all.
 
-**Why the client needs two threads:** because `recv()` blocks. If your one and
-only thread is waiting to receive, it can't also let you type. Give receiving
-its own worker and the typing stays responsive.
+## 4. Knocking on doors
 
----
+A port scanner is a simple idea with a satisfying result. Try connecting to a
+bunch of ports and see which ones answer. An open port answers right away. A
+closed one refuses you. And some just say nothing at all.
 
-## 3. dns-lookup — turning names into numbers
+That third case is the sneaky one. When nothing answers, it could be a firewall
+quietly dropping your knock, or it could just be a slow machine. From the
+outside those two look exactly the same, which is a real trap: a slow refusal
+looks just like a wall.
 
-**The one-line idea:** how does "google.com" become an IP address? This tool
-does that lookup, does the reverse (IP back to a name), times it, and asks
-different DNS servers what they think.
+What made this project click was speed. Scanning twenty five ports one at a
+time took about fifty seconds, because of that two second delay I mentioned.
+Scanning them all at once with fifty workers took about two seconds. The
+slowest worker sets the pace, not the sum of all of them. That's why every real
+scanner fires lots of connections at the same time.
 
-**What I built:** a command-line tool that resolves a domain, does reverse
-lookups, shows timing, and can send a raw DNS question over UDP to compare
-Google (8.8.8.8), Cloudflare (1.1.1.1), and the local resolver.
+I also had the scanner grab the little greeting some services send as soon as
+you connect, which is called a banner. A fake mail server said hello right away
+and the scanner caught it. A fake web server said nothing, because web servers
+wait for you to ask first.
 
-**The words:**
+One thing I want to be clear about: every connection attempt is a real
+handshake, so it shows up in the target's logs. Scanning machines you don't
+own is illegal in most places. This one is for your own laptop and localhost.
+Honestly, that's the most useful version anyway, because it tells you what you
+are accidentally exposing.
 
-- **DNS** is the internet's phonebook. You give it a name, it gives you a
-  number. Nobody memorises IP addresses; they memorise names and let DNS fill
-  in the rest.
-- **UDP** is the transport DNS usually uses. Think of it as a postcard: you
-  scribble a question, drop it in the mail, and hope for an answer. No
-  handshake, no tracking, no guarantee. It's fast and cheap.
-- **`getaddrinfo()`** is how you ask your operating system "what addresses does
-  this name have?" It does the DNS work for you.
+## 5. How fast, and what gets lost
 
-**What surprised me:** the same domain gives *different* IP addresses
-depending on which DNS server you ask. That's not a mistake — big sites hand
-out different addresses so you get routed to a nearby server. That's called
-load balancing, and you can watch it happen from your own terminal.
+This one was about the other transport, UDP, and how it differs from TCP when
+you actually measure it instead of just reading about it. It sends probes over
+both, times the round trip, and counts how many disappear or arrive out of
+order.
 
-**The lesson:** before any connection is made, a name lookup almost always
-happens first. DNS is that quiet first step nobody thinks about — until it
-fails, and then nothing works.
+Round trip time is exactly what it sounds like: how long a message takes to go
+and come back. Jitter is how much that time wobbles from one message to the
+next. Packet loss is a message that never arrived at all. A phone call or a
+game cares a lot about jitter, because a jumpy connection makes voices break
+up.
 
----
+I managed to fool myself badly here, and I'm keeping the story in because it's
+the most useful thing I learned. My first measurement said UDP was about a
+hundred times slower than TCP. That made no sense. The problem was my method. I
+fired three hundred probes in one burst and only then started collecting the
+replies, so the first probe's "round trip" quietly included the time it took to
+send all the others. Once I switched to sending one and waiting for it, both
+landed around a twentieth of a millisecond. The lesson is that you measure your
+measuring method, not just the network.
 
-## 4. port-scanner — knocking on doors
+The second surprise was that on my own laptop TCP was just as fast as UDP,
+sometimes faster. The famous "UDP is faster" advantage is about real networks
+with distance and loss, not about two programs on the same machine.
 
-**The one-line idea:** try connecting to a bunch of ports and see which ones
-answer. Open doors answer, closed ones don't.
-
-**What I built:** a scanner that fires lots of connection attempts at once
-(50 by default), sorts each port into open / closed / timeout, labels
-well-known services (80 = http, 443 = https, 22 = ssh), and can grab the
-"banner" a service says when you connect.
-
-**The words:**
-
-- **Open port:** someone's in that room. The connection completes.
-- **Closed port:** the room is empty. The network refuses you.
-- **Timeout:** nobody says anything at all. Could be a firewall quietly
-  dropping your knock — you can't tell the difference between "silent" and
-  "slow" from the outside.
-
-**What surprised me:** 25 ports scanned in about 2 seconds with threads, versus
-roughly 50 seconds if you did them one at a time. And a *slow* refusal looks
-exactly like a *firewall* — same "no answer in time." That's a real-world trap:
-scanners get fooled by slow networks.
-
-**The lesson:** each connection attempt is a real TCP handshake, so it shows up
-in the target's logs. Scanning machines you don't own is illegal in most
-places. This one is for your own laptop and localhost only — checking what
-you're accidentally exposing is a genuinely useful, defensive habit.
-
----
-
-## 5. latency-analyzer — how fast, and what gets lost
-
-**The one-line idea:** send probes over UDP and over TCP, measure how long the
-round trip takes, and count how many vanish or arrive out of order.
-
-**What I built:** two echo servers (one UDP, one TCP) and a client that reports
-the minimum, average, maximum, and median round-trip time, plus *jitter* (how
-much the timing wobbles) and packet loss. It even draws a little text
-histogram. The UDP server can simulate a bad network so you can watch loss and
-reordering happen.
-
-**The words:**
-
-- **RTT (round-trip time):** time for a message to go and come back.
-- **Jitter:** how much that time jumps around. Steady is good for calls and
-  games; jumpy is bad.
-- **Packet loss:** a message that never arrived. TCP retries silently; UDP
-  does not.
-
-**What surprised me #1 (my own bug):** my first measurement said UDP was a
-hundred times slower than TCP. That was nonsense. I had fired all 300 probes
-in one burst and *then* started collecting replies, so the first probe's
-"round trip" secretly included the time it took to send all the others. Once I
-switched to send-one-wait-one, both landed around 0.04–0.06 milliseconds. The
-lesson: **you measure your measuring method, not just the network.**
-
-**What surprised me #2:** on loopback (same machine), TCP was just as fast as
-UDP — sometimes faster. The famous "UDP is faster" advantage only shows up on
-real networks with distance and loss, not inside your own computer.
-
-**What surprised me #3:** my first "reorder" simulator didn't reorder anything.
-It always sent the older packet first, which is still in order. The analyzer
-correctly reported zero reordering — that's how I caught it. I fixed the
-simulator to sometimes send the newer one first, and then it flagged half the
+The third surprise was my own bug again. My reorder simulator didn't actually
+reorder anything. It always sent the older packet first, which is still in
+order. The analyzer correctly reported zero reordering, and that's how I caught
+it. Once I made it sometimes send the newer packet first, it flagged half the
 packets as out of order.
 
-**The lesson:** TCP promises order and delivery; UDP promises nothing and lets
-you build what you need on top. That's also why the UDP server is tiny — one
-loop, no accept, no threads — while the TCP server needs all that machinery.
+And this is where the difference between the two transports really landed for
+me. TCP promises order and delivery. UDP promises nothing, so anything you need
+has to be built on top. That's also why the UDP server was tiny, just one loop
+with no accepting and no threads, while the TCP server needed all that extra
+machinery to keep its promises.
 
----
+## 6. The language of the web
 
-## 6. http-tool — the language of the web
+Next I wanted to see what a web page really is. So I built a tiny curl by hand,
+using nothing but sockets.
 
-**The one-line idea:** build a tiny `curl` by writing HTTP by hand, to see that
-it's just text over a TCP connection.
+The answer is that HTTP is just a text conversation. You send a line like
+"GET /page HTTP/1.1", then a few headers, and the host header is required, then
+a blank line, then the body if there is one. The reply is a status line like
+"200 OK" or "404 Not Found", more headers, a blank line, and then the body.
 
-**What I built:** GET, HEAD, and HTTPS requests, plus a throwaway local server
-for testing. No `requests` library — just sockets.
+HTTPS is the exact same conversation, just wrapped in encryption. Nothing about
+the text changes. The tube around it changes.
 
-**The words:**
+What clicked is that a web page isn't magic. It's a few lines of text travelling
+over a connection I already knew how to make. Once I'd written the request by
+hand, the whole web felt a lot less mysterious.
 
-- **HTTP** is a text conversation. You send a line like
-  `GET /page HTTP/1.1`, then some headers (the `Host` header is required),
-  then a blank line, then the body. The reply is a status line
-  (`200 OK`, `404 Not Found`), more headers, a blank line, and the body.
-- **HTTPS** is the exact same conversation, just wrapped in encryption (TLS).
+## 7. Reading the certificate
 
-**What clicked:** a web page is not magic. It's a few lines of text travelling
-over a TCP connection you already know how to make. Once you've written the
-request by hand, the whole web feels a lot less mysterious.
+To understand HTTPS, I didn't try to build encryption. That's a whole subject
+on its own and a bad idea to invent yourself. Instead I looked at what the TLS
+handshake already tells you, because it hands over a lot.
 
----
+TLS is the sealed tube around the connection. Everything inside is scrambled,
+so nobody in between can read it or change it. To prove it's really talking to
+the right server, the server shows a certificate, which is basically an ID
+card. It says "I really am example.com," and a company your computer already
+trusts has signed it. Browsers check that signature, check the name matches,
+and check the card hasn't expired, all before they trust a single byte.
 
-## 7. tls-inspector — reading the certificate
+The surprise here was a Python quirk. When you turn certificate checking off,
+the function that should give you the certificate hands back an empty
+dictionary. It turns out Python only parses the certificate after a successful
+check. So to inspect a broken one, you have to grab the raw bytes and decode
+them yourself. That's also how I got to see that a self signed certificate has
+the same name as its issuer, because it vouched for itself.
 
-**The one-line idea:** HTTPS is HTTP inside TLS. Instead of *building*
-encryption (a huge topic on its own), look at what the TLS handshake already
-tells you.
+In real life I pointed it at example.com and it showed a strong modern setup,
+TLS 1.3 with a good cipher and a certificate valid for a few more months. Then
+I pointed it at a site with an expired certificate and it printed a big warning
+and showed minus four thousand days left. That number alone taught me more
+about certificate checks than any explanation could.
 
-**What I built:** a tool that connects to any HTTPS host and prints the
-negotiated protocol (TLS 1.2 or 1.3), the cipher in use, and the certificate's
-subject, issuer, validity dates, and the list of names it's valid for. It also
-flags bad certificates.
+## 8. Putting it all in one box
 
-**The words:**
+The last project wasn't really a new idea. It was a way to prove the others fit
+together. One command with subcommands for DNS, scanning, latency, HTTP and
+TLS, plus pointers to the interactive chat and echo servers.
 
-- **TLS** is the sealed tube around your TCP connection. Everything inside is
-  scrambled, so nobody in between can read or change it.
-- A **certificate** is the server's ID card. It says "I really am example.com"
-  and it's signed by a company your computer already trusts (a Certificate
-  Authority).
-- **SAN** (Subject Alternative Name) is the list of names the ID card covers —
-  modern browsers trust this, not the old "Common Name" field.
-- **Expiry** is when the ID card stops being valid. Past that date, browsers
-  refuse to trust it.
-
-**What surprised me:** when you turn certificate checking *off* in Python,
-`getpeercert()` hands you back an empty dictionary. The certificate is only
-parsed *after* a successful verification. So to inspect a broken certificate
-you have to grab the raw bytes and decode them yourself. (That's also how I
-got to see that a self-signed certificate has the same name as its issuer —
-it vouched for itself.)
-
-**What I saw in real life:** `example.com` used TLS 1.3 with a strong cipher,
-its certificate valid for a few more months. `expired.badssl.com` failed
-verification because its certificate expired back in 2015 — the tool printed
-a big warning and showed *minus four thousand days* left.
-
----
-
-## 8. net-capstone — putting it all in one box
-
-**The one-line idea:** one command that can do all of the above.
-
-**What I built:** `net` — a single command-line tool with subcommands: `dns`,
-`scan`, `latency`, `http`, `tls`, plus pointers to the interactive
-`echo` and `chat` servers. It doesn't copy code; it imports each project and
-runs it.
-
-**What it proved:** the projects really are modular. The whole stack —
-name lookup, connection, probing, measuring, web requests, encryption — can
-live behind one interface. That's the real point of the capstone: not that
-it's hard, but that it shows everything fits together.
-
----
+It doesn't copy any of the earlier code. It imports each project and runs it,
+which is the whole point. When one tool can drive all of them, you know the
+pieces were actually modular instead of seven unrelated scripts.
 
 ## The map, now that it's done
 
-```
-Layer                What it's about              Which project
----------------------------------------------------------------
-transport (TCP)      reliable, ordered stream     tcp-echo, tcp-chat
-transport (UDP)      fire and forget              latency-analyzer, dns-lookup
-naming               names -> IP addresses        dns-lookup
-probing              which doors are open         port-scanner
-application          the language of the web      http-tool
-security             encryption + identity        tls-inspector
-glue                 one door for everything      net-capstone
-```
+If you want to remember the shape of it, here's the short version in words.
 
-Read that top to bottom and you've got the shape of basic networking:
-names get resolved, connections get made, bytes get moved (reliably or not),
-protocols get spoken, and security gets layered on top.
+TCP is the reliable, ordered transport, and that's what the echo and chat
+projects taught. UDP is the fire and forget one, and the latency project and
+the raw DNS question taught that. DNS is naming, turning names into addresses.
+Port scanning is about probing which doors are open. HTTP is the language of
+the web sitting on top of TCP. TLS is the security layer wrapped around it. And
+the capstone is just one door onto all of it.
 
----
+Read that paragraph again slowly and you've got the shape of basic networking.
+Names get resolved, connections get made, bytes get moved reliably or not,
+protocols get spoken, and trust gets layered on top.
 
 ## How I know it actually worked
 
-I didn't just write code and assume. Every project has real tests running
-against real sockets on this machine:
+I didn't just write code and assume it was fine. Every project has real tests
+that run against real sockets on this machine. Four for echo, five for chat,
+six for DNS, twelve for the scanner, seven for latency, three for HTTP, six for
+TLS, plus a quick end to end check for the capstone.
 
-| Project | Tests | What they check |
-|---|---|---|
-| tcp-echo | 4 | echoes back, multiple clients, refusals |
-| tcp-chat | 5 | broadcast, no self-echo, join/leave, errors |
-| dns-lookup | 6 | resolution, reverse, bad names, raw UDP |
-| port-scanner | 12 | open/closed detection, banners, parsing |
-| latency-analyzer | 7 | loss, reorder, ordering, stats |
-| http-tool | 3 | request building, response parsing, GET |
-| tls-inspector | 6 | cert decoding, dates, verified/unverified |
-| net-capstone | smoke | runs the real projects end to end |
-
-If a test passes, it's because a real server answered a real socket, not
+When those tests pass, it's because a real server answered a real socket. Not
 because I hoped it would.
-
----
 
 ## If you're learning this too
 
-A few things I'd pass on, honestly:
+A few things I'd genuinely pass on.
 
-1. **Build the smallest thing that works, then break it on purpose.** I
-   learned more from the missing `.encode()` and the fake "reorder" than from
-   anything that worked first try.
-2. **Measure instead of assuming.** Textbooks say UDP is faster than TCP. On
-   my own laptop it wasn't. The only way to know is to time it yourself.
-3. **Silent failures are the worst kind.** A dead thread, a dropped packet, a
-   timed-out port — none of them shout at you. Learn what "nothing happened"
-   looks like.
-4. **Only point tools at your own machines** unless you have permission. The
-   scanner and the probes are for learning on localhost.
+First, build the smallest thing that works, then break it on purpose. I learned
+more from the missing encode call and the fake reorder than from anything that
+worked the first time.
 
-## What's next (not required, just where the road goes)
+Second, measure instead of assuming. Everyone says UDP is faster than TCP. On
+my own laptop it wasn't. The only way to know is to time it yourself.
 
-Basic networking is done. The next tier is different: capturing packets,
-working with raw sockets, understanding NAT and firewalls, load balancing, and
-IoT protocols like MQTT. But everything after this still rests on the same
-handful of ideas above — names, connections, bytes, protocols, trust.
+Third, watch out for silent failures. A dead worker, a dropped packet, a timed
+out port. None of them shout at you. Learn what "nothing happened" looks like,
+because that's usually where the real problem is hiding.
+
+And fourth, only point these tools at machines you own or have permission to
+test. The scanner and the probes are for learning on localhost. The moment you
+point them somewhere else, you've crossed from curious to something else.
+
+## Where the road goes next
+
+Basic networking is done. The next tier is a different kind of work: capturing
+packets, using raw sockets, understanding NAT and firewalls, load balancing,
+and IoT protocols like MQTT. But everything after this still rests on the same
+handful of ideas above. Names, connections, bytes, protocols, and trust.
